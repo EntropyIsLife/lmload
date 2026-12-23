@@ -1,0 +1,33 @@
+[Unit]
+Description=LM Studio headless OpenAI server (pinned to Quadro RTX 8000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# --- GPU PIN: only the RTX 8000 is visible to the engine (Quadro P4000 stays free) ---
+# NOTE: this pin is backend-specific and only bites if the SELECTED runtime is CUDA.
+# Verify with:  lms runtime ls   (expect ✓ on llama.cpp-linux-x86_64-nvidia-cuda-avx2)
+#               lms runtime survey   (must list ONLY the Quadro RTX 8000)
+# The Vulkan backend IGNORES CUDA_VISIBLE_DEVICES and will silently split a model
+# across both cards — that cost ~8 GB of weights on the P4000 over PCIe until 2026-09-26.
+Environment=CUDA_VISIBLE_DEVICES=GPU-b6a09248-5255-a0ad-716b-65197d65da9d
+# Fallback pin for the Vulkan backend, in case it ever gets re-selected. Vulkan takes
+# ENUMERATION INDICES here, not UUIDs (GGML_VK_VISIBLE_DEVICE_UUIDS wants a Vulkan
+# deviceUUID, which is NOT the nvidia-smi "GPU-..." string). Index 0 = RTX 8000 today;
+# re-check with: llama-server --list-devices  in the vulkan backend dir if cards change.
+Environment=GGML_VK_VISIBLE_DEVICES=0
+# --- Network bind for Tailscale / LAN reachability ---
+Environment=LMS_SERVER_HOST=0.0.0.0
+# Guard: refuse to start unless the models dir is present, so the daemon never
+# recreates an empty models dir and comes up serving nothing. (LXC: models live on
+# the container rootfs at /mnt/storage/lmstudio-models; there is no separate mount to wait on.)
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do test -d /mnt/storage/lmstudio-models && exit 0; sleep 1; done; echo "ERROR: /mnt/storage/lmstudio-models missing - refusing to start"; exit 1'
+# Clear any stray un-pinned daemon before we start (leading "-" = ignore if none)
+ExecStartPre=-/usr/bin/pkill -9 -x llmster
+ExecStart=/home/mumm/.lmstudio/bin/lms server start --port 1234 --bind 0.0.0.0 --cors
+ExecStop=/home/mumm/.lmstudio/bin/lms server stop
+
+[Install]
+WantedBy=default.target

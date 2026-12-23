@@ -1,9 +1,20 @@
 #!/home/mumm/.lmstudio-sdk-venv/bin/python
 """lmload - load/unload LM Studio models with good defaults (flash-attn + Q8 KV,
 auto-fit context to the RTX 8000's VRAM). See `lmload --help`."""
-import argparse, os, struct, subprocess, sys
+import argparse, json, os, struct, subprocess, sys, time
 
-MODELS_DIR = os.path.expanduser("~/.lmstudio/models")
+def _models_dir():
+    """Follow LM Studio's configured models directory (downloadsFolder), wherever it lives."""
+    try:
+        with open(os.path.expanduser("~/.lmstudio/settings.json")) as f:
+            d = json.load(f).get("downloadsFolder")
+        if d and os.path.isdir(d):
+            return d
+    except Exception:
+        pass
+    return os.path.expanduser("~/.lmstudio/models")
+
+MODELS_DIR = _models_dir()
 # RTX 8000 is the pinned card; total VRAM in MiB and reserves (MiB)
 GPU_TOTAL_MIB = 49152
 SYS_RESERVE_MIB = 1024        # Xorg/desktop etc. on the card
@@ -11,6 +22,44 @@ COMPUTE_RESERVE_MIB = 3072    # llama.cpp compute/graph buffers
 # bytes per KV element by cache quant type
 KV_BYTES = {"f16": 2.0, "f32": 4.0, "q8_0": 1.0625, "q5_1": 0.75, "q5_0": 0.6875,
             "q4_1": 0.625, "q4_0": 0.5625, "iq4_nl": 0.5625}
+
+# short aliases -> a substring of the model key (so `lmload glm4-32b` etc. just work)
+ALIASES = {
+    "glm4-32b":      "glm-4-32b",
+    "qwen3.6-moe":   "qwen3.6-35b-a3b",
+    "qwen3.6-40b":   "qwen3.6-40b",
+    "qwen3-coder":   "qwen3-coder-30b",
+    "qwen3.8-27b":   "qwen3.8-27b",
+    "gemma4-31b":    "gemma-4-31b-it-qat",
+    "gemma4-26b":    "gemma-4-26b-a4b-it",
+}
+
+# A successful load is "pinned" here so it can be replayed after a reboot or an
+# LM Studio restart, both of which drop VRAM. lmload-restore.timer replays it;
+# --unload clears it, so an explicit unload stays unloaded.
+PIN_PATH = os.path.expanduser("~/.config/lmload/pinned.json")
+
+def pin_write(model_key, args, loaded_ctx):
+    try:
+        os.makedirs(os.path.dirname(PIN_PATH), exist_ok=True)
+        flags = ["--ctx", args.ctx, "--kv", args.kv, "--gpu", args.gpu, "--ttl", args.ttl]
+        if args.extend:   flags.append("--extend")
+        if args.no_flash: flags.append("--no-flash")
+        tmp = PIN_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            # loaded_ctx is recorded for display only — it is NOT replayed. The flags are,
+            # so --ctx stays the request ("500k"), which auto-fit may cap again on restore.
+            json.dump({"model_key": model_key, "flags": flags,
+                       "loaded_ctx": loaded_ctx}, f, indent=2)
+        os.replace(tmp, PIN_PATH)
+    except Exception as e:
+        print(f"   ! could not pin for restore: {e}")
+
+def pin_clear():
+    try:
+        os.remove(PIN_PATH); return True
+    except FileNotFoundError:
+        return False
 
 def gguf_arch(path):
     """Read just enough GGUF metadata to size the KV cache."""
@@ -39,22 +88,30 @@ def gguf_arch(path):
         k, off = rstr(off); t = U(off,4,"<I"); off += 4; v, off = rval(off,t); kv[k] = v
     a = kv.get("general.architecture", "")
     g = lambda s: kv.get(f"{a}.{s}")
+    n_head = g("attention.head_count")
+    n_embd = g("embedding_length")
+    # llama/Yi-family GGUFs often omit key/value_length; head_dim = n_embd / n_head then.
+    head_dim = g("attention.key_length")
+    if head_dim is None and n_head and n_embd:
+        head_dim = n_embd // n_head
     return {
         "arch": a,
         "n_layer": g("block_count"),
-        "n_kv": g("attention.head_count_kv"),
-        "k_len": g("attention.key_length"),
-        "v_len": g("attention.value_length"),
+        "n_kv": g("attention.head_count_kv") or n_head,   # non-GQA models omit head_count_kv
+        "k_len": g("attention.key_length") or head_dim,
+        "v_len": g("attention.value_length") or head_dim,
         "native_ctx": g("context_length"),
     }
 
-def fit_context(meta, weight_mib, kv_type, want=None):
-    """Auto-pick a context that fits with headroom (capped to native), or size `want`."""
+def fit_context(meta, weight_mib, kv_type, want=None, extend=False):
+    """Auto-pick a context that fits with headroom (capped to native), or size `want`.
+    With extend=True the native cap is lifted (caller applies RoPE scaling at load)."""
     per_tok = meta["n_layer"] * meta["n_kv"] * (meta["k_len"] + meta["v_len"]) * KV_BYTES[kv_type]
     free_for_kv = GPU_TOTAL_MIB - SYS_RESERVE_MIB - COMPUTE_RESERVE_MIB - weight_mib
     # 'auto' fills to 90% of the KV budget and rounds down to 2048 -> real headroom
     auto_tok = int(free_for_kv * 0.90 * 1024 * 1024 / per_tok) // 2048 * 2048
-    cap = meta["native_ctx"] or auto_tok
+    native = meta["native_ctx"] or auto_tok
+    cap = auto_tok if extend else min(native, auto_tok)   # --extend lifts the native ceiling
     fit = max(0, min(auto_tok, cap))
     chosen = min(want, cap) if want else fit
     kv_mib = chosen * per_tok / 1024 / 1024
@@ -65,6 +122,7 @@ def list_models():
     return list(lms.list_downloaded_models("llm"))
 
 def match(models, q):
+    q = ALIASES.get(q.strip().lower(), q)   # resolve a short alias to its key substring
     ql = q.lower()
     exact = [m for m in models if m.model_key.lower() == ql]
     if exact: return exact
@@ -77,6 +135,10 @@ def cmd_ls():
         try: nat = gguf_arch(p)["native_ctx"]
         except Exception: nat = "?"
         print(f"  {sz:6.1f}GB  native_ctx={nat:<8}  {m.model_key}")
+    if ALIASES:
+        print("\naliases:")
+        for k, v in ALIASES.items():
+            print(f"  {k:<10} -> *{v}*")
 
 def cmd_unload(target):
     import lmstudio as lms
@@ -89,10 +151,67 @@ def cmd_unload(target):
             except Exception as e: print(f"  ! {ident}: {e}")
     if not n: print("  (nothing to unload)")
 
+def cmd_pin():
+    if not os.path.exists(PIN_PATH):
+        print("no pinned model (nothing will be restored after a reboot)"); return
+    pin = json.load(open(PIN_PATH))
+    flags = pin["flags"]
+    print(f"pinned  {pin['model_key']}  {' '.join(flags)}")
+    # Flag away: the requested --ctx can differ from what auto-fit actually loaded.
+    ctx_req = flags[flags.index("--ctx") + 1] if "--ctx" in flags else "auto"
+    loaded = pin.get("loaded_ctx")
+    if loaded is not None:
+        note = "" if str(parse_ctx(ctx_req)) == str(loaded) else f"  ← capped from {ctx_req}"
+        print(f"ctx     {loaded}{note}")
+    print(f"file    {PIN_PATH}")
+
+def cmd_restore(wait):
+    """Reload the pinned model if it isn't loaded. Idempotent — safe to run on a timer."""
+    if not os.path.exists(PIN_PATH):
+        print("no pinned model; nothing to restore"); return
+    pin = json.load(open(PIN_PATH))
+    key = pin["model_key"]
+    import lmstudio as lms
+    # At boot this races the LM Studio server coming up, so poll instead of failing.
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            loaded = lms.list_loaded_models("llm"); break
+        except Exception as e:
+            if time.monotonic() >= deadline:
+                print(f"LM Studio server not reachable after {wait}s: {e}"); sys.exit(1)
+            time.sleep(3)
+    for m in loaded:
+        if key.lower() == (getattr(m, "identifier", "") or "").lower():
+            print(f"  {key} already loaded; nothing to do"); return
+    print(f"restoring pinned model {key}")
+    # Replay the original load through main() so context auto-fit etc. apply identically.
+    os.execv(sys.argv[0], [sys.argv[0], key, *pin["flags"]])
+
+def parse_ctx(s):
+    """'auto' -> None; accepts k/m suffixes (k=1024, m=1048576). e.g. 32k=32768, 500k=512000, 1m=1048576."""
+    s = s.strip().lower()
+    if s == "auto":
+        return None
+    mult = 1
+    if s.endswith("k"): mult, s = 1024, s[:-1]
+    elif s.endswith("m"): mult, s = 1024 * 1024, s[:-1]
+    return int(round(float(s) * mult))
+
+CTX_CHEAT = """context shortcuts for --ctx (add --extend to exceed a model's native max):
+    8k=8192      16k=16384     32k=32768      64k=65536
+  128k=131072   256k=262144   500k=512000   512k=524288   1m=1048576
+  (k=1024, m=1048576; also `auto` = biggest that safely fits. e.g. --ctx 128k)"""
+
 def main():
-    ap = argparse.ArgumentParser(prog="lmload", description="Load an LM Studio model with flash-attn + quantized KV, context auto-fit to the RTX 8000.")
+    ap = argparse.ArgumentParser(
+        prog="lmload",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Load an LM Studio model with flash-attn + quantized KV, context auto-fit to the RTX 8000.",
+        epilog=CTX_CHEAT + "\n\naliases: " + ", ".join(ALIASES) + "  (e.g. `lmload glm4-32b`). See `lmload --ls`.")
     ap.add_argument("query", nargs="?", help="fuzzy model name (substring of the model key)")
-    ap.add_argument("--ctx", default="auto", help="context length: 'auto' (max that fits) or a number e.g. 65536")
+    ap.add_argument("--ctx", default="auto", help="context length: 'auto', a number (65536), or k/m shorthand (64k, 128k, 500k, 1m)")
+    ap.add_argument("--extend", action="store_true", help="allow ctx beyond the model's native max via linear RoPE scaling (quality softens past native)")
     ap.add_argument("--kv", default="q8_0", choices=list(KV_BYTES), help="KV cache quant (default q8_0)")
     ap.add_argument("--gpu", default="1.0", help="GPU offload ratio 0-1 or 'max' (default max)")
     ap.add_argument("--ttl", default="none", help="idle unload seconds, or 'none' to stay loaded (default none)")
@@ -100,11 +219,20 @@ def main():
     ap.add_argument("--keep", action="store_true", help="don't unload other models first")
     ap.add_argument("--dry-run", action="store_true", help="show the plan, don't load")
     ap.add_argument("--ls", action="store_true", help="list downloaded models and exit")
-    ap.add_argument("--unload", metavar="NAME", help="unload a loaded model (name or 'all') and exit")
+    ap.add_argument("--unload", metavar="NAME", help="unload a loaded model (name or 'all') and exit; also clears the restore pin")
+    ap.add_argument("--no-pin", action="store_true", help="load without pinning (model will NOT come back after a reboot)")
+    ap.add_argument("--pin", action="store_true", help="show the currently pinned model and exit")
+    ap.add_argument("--restore", action="store_true", help="reload the pinned model if absent (used by lmload-restore.timer)")
+    ap.add_argument("--wait", type=int, default=180, help="seconds to wait for the LM Studio server during --restore (default 180)")
     args = ap.parse_args()
 
     if args.ls: return cmd_ls()
-    if args.unload is not None: return cmd_unload(args.unload)
+    if args.pin: return cmd_pin()
+    if args.restore: return cmd_restore(args.wait)
+    if args.unload is not None:
+        cmd_unload(args.unload)
+        if pin_clear(): print("  cleared restore pin")
+        return
     if not args.query: ap.error("give a model name, or use --ls / --unload")
 
     models = list_models()
@@ -119,20 +247,37 @@ def main():
     weight_mib = os.path.getsize(path) / 1024 / 1024
     meta = gguf_arch(path)
     kv_type = "f16" if args.no_flash else args.kv
-    want = None if args.ctx == "auto" else int(args.ctx)
-    ctx, fitmax, kv_mib, per_tok = fit_context(meta, weight_mib, kv_type, want)
+    want = parse_ctx(args.ctx)
+    ctx, fitmax, kv_mib, per_tok = fit_context(meta, weight_mib, kv_type, want, extend=args.extend)
+    native = meta["native_ctx"] or ctx
+    # linear RoPE scaling to run beyond the trained context (rope_freq_scale = native/target)
+    rope_scale = (native / ctx) if (args.extend and ctx > native) else None
     est_total = weight_mib + kv_mib + COMPUTE_RESERVE_MIB + SYS_RESERVE_MIB
 
     print(f"model      {m.model_key}")
     print(f"arch       {meta['arch']}  layers={meta['n_layer']} kv_heads={meta['n_kv']} head_dim={meta['k_len']}+{meta['v_len']}")
     print(f"weights    {weight_mib/1024:.1f} GiB    native_ctx {meta['native_ctx']}")
     print(f"KV         {kv_type}  ({per_tok/1024:.2f} KiB/token)   safe-auto ctx ≈ {fitmax}")
-    print(f"-> loading ctx={ctx}  flash={'off' if args.no_flash else 'on'}  gpu={args.gpu}  ttl={args.ttl}")
+    print(f"-> loading ctx={ctx}  flash={'off' if args.no_flash else 'on'}  gpu={args.gpu}  ttl={args.ttl}"
+          + (f"  rope_scale={rope_scale:.3f}" if rope_scale else ""))
     warn = bool(want) and est_total > GPU_TOTAL_MIB - 1536
     print(f"   est VRAM ≈ {est_total/1024:.1f} GiB of {GPU_TOTAL_MIB/1024:.0f} GiB"
           + ("   ⚠ TIGHT — may OOM at full context" if warn else ""))
-    if want and want > fitmax:
-        print(f"   ⚠ requested {want} is above the safe-auto {fitmax}; loading as asked — watch nvidia-smi at full context")
+    if rope_scale:
+        print(f"   ⚠ extending native {native} → {ctx} via linear RoPE scaling ({rope_scale:.3f}); coherence softens the further past native you go")
+    elif want and want > fitmax:
+        # fitmax IS the effective ceiling (min of the native and VRAM caps), so report the
+        # cap that actually bound the request — and the value it was actually capped to.
+        # Getting this backwards used to claim "capped to <native>" while loading far less,
+        # and suggest --extend even when --extend was already given and could not help.
+        if not args.extend and native and fitmax == native:
+            print(f"   note: {want} exceeds native {native}; capped to {ctx}. Add --extend to force it (applies RoPE scaling)")
+        else:
+            need_gib = want * per_tok / 1024 / 1024 / 1024
+            print(f"   ⚠ {want} does not fit in VRAM: KV at {per_tok/1024:.2f} KiB/token would need "
+                  f"{need_gib:.0f} GiB; capped to {ctx}")
+            if not args.extend and native and want > native:
+                print(f"     ({want} is also past native {native}, but VRAM binds first — --extend would not help)")
     if args.dry_run: return
 
     import lmstudio as lms
@@ -140,6 +285,8 @@ def main():
         cmd_unload("all")
     gpu_ratio = 1.0 if args.gpu == "max" else float(args.gpu)
     cfg = {"context_length": ctx, "gpu": {"ratio": gpu_ratio}}
+    if rope_scale:
+        cfg["rope_frequency_scale"] = rope_scale
     if args.no_flash:
         cfg["flash_attention"] = False
     else:
@@ -154,6 +301,11 @@ def main():
     model = lms.llm(m.model_key, ttl=ttl, config=cfg)
     eff = "~24.8d (max)" if args.ttl == "none" else f"{ttl}s"
     print(f"✅ loaded {model.identifier} @ ctx {ctx}  (ttl={eff})")
+    if args.no_pin:
+        print("   not pinned (--no-pin): will NOT be restored after a reboot")
+    else:
+        pin_write(m.model_key, args, ctx)
+        print("   pinned: will be restored after a reboot or LM Studio restart")
 
 if __name__ == "__main__":
     main()

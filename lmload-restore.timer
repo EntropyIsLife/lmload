@@ -1,0 +1,14 @@
+[Unit]
+Description=Keep the pinned LM Studio model resident in the RTX 8000
+
+[Timer]
+# Boot pass: covers the reboot case (the common one).
+OnBootSec=45s
+# Watchdog pass: also covers an LM Studio crash/restart and the ~24.8-day
+# int32 TTL ceiling that lmload is forced to use as its "forever".
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=lmload-restore.service
+
+[Install]
+WantedBy=timers.target

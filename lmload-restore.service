@@ -1,0 +1,19 @@
+[Unit]
+Description=Restore the pinned LM Studio model into the RTX 8000
+# VRAM does not survive a reboot or an LM Studio restart, and lmstudio.service
+# brings up the server with NO model loaded. Without this, the host answers
+# /v1/chat/completions with "No models loaded" until someone runs lmload by hand
+# (that is exactly what happened across 2026-12-22 20:19 -> 2026-12-23 19:02).
+After=lmstudio.service
+Wants=lmstudio.service
+
+[Service]
+Type=oneshot
+# --restore is a no-op when the pinned model is already loaded, so this is safe
+# to run repeatedly from the timer. It polls for the server, hence the long-ish
+# timeout: a cold load of a ~30 GB model off disk can take a couple of minutes.
+ExecStart=/home/mumm/.local/bin/lmload --restore --wait 180
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
